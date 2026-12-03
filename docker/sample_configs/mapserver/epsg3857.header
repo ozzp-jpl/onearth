@@ -25,6 +25,15 @@ MAP
   END
 
   OUTPUTFORMAT
+    NAME                "png_raw"
+    DRIVER              "GDAL/PNG"
+    MIMETYPE            "image/png; mode=raw"
+    IMAGEMODE           BYTE
+    EXTENSION           "png"
+    FORMATOPTION        "BAND_COUNT=4"
+  END
+
+  OUTPUTFORMAT
     NAME "jpeg"
     DRIVER AGG/JPEG
     MIMETYPE "image/jpeg"

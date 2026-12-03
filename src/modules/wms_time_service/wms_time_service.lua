@@ -21,9 +21,9 @@ local function get_query_param(param, query_string)
     local query_parts = split("&", query_string)
     local date_string = nil;
     for _, part in pairs(query_parts) do
-        local query_pair = split("=", part)
-        if string.lower(query_pair[1]) == param then
-            return query_pair[2]
+        local key, value = string.match(part, "^([^=]*)=(.*)$")
+        if key and string.lower(key) == param and value ~= "" then
+            return value
         end
     end
     return date_string
@@ -192,8 +192,10 @@ function onearth_wms_time_service.handler(endpointConfig)
             if not format then
                 return sendResponse(200, 'No FORMAT parameter specified')
             end
-            if format ~= "image%2Fpng" and format ~= "image/png" and format ~= "image%2Fjpeg" and format ~= "image/jpeg" and format ~= "image/tiff" and format ~= "image%2Ftiff" then
-                return sendErrorResponse("InvalidParameterValue", "FORMAT", "Invalid format parameter \"" .. format .. "\", must be image/png, image/jpeg, or image/tiff for GetMap requests.")
+            local decoded_format = string.gsub(string.gsub(format, "+", " "), "%%(%x%x)",
+                function(h) return string.char(tonumber(h,16)) end)
+            if decoded_format ~= "image/png" and decoded_format ~= "image/jpeg" and decoded_format ~= "image/tiff" and decoded_format ~= "image/png; mode=raw" then
+                return sendErrorResponse("InvalidParameterValue", "FORMAT", "Invalid format parameter \"" .. format .. "\", must be image/png, image/png; mode=raw, image/jpeg, or image/tiff for GetMap requests.")
             end
             local layers_string = get_query_param("layers", query_string)
             local layers_url = ""

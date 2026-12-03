@@ -38,6 +38,18 @@ epsg_code: "EPSG:4326"
  ```
 See [OnEarth Configuration](../../doc/configuration.md) for more information about OnEarth configuration files.
 
+## Raw PNG Output
+
+`image/png` composites layers with their alpha band, which sets the RGB values of fully transparent pixels to 0.
+The `image/png; mode=raw` output format (defined in the sample mapfile headers) instead copies the 4 bands of the
+source PNG tiles as data, so pixels with alpha 0, such as colormap entries marked transparent, keep their RGB values.
+This lets clients like Worldview toggle those entries back on.
+
+Raw mode does not composite: request a single raster layer per GetMap. Output gamma is not applied.
+
+Sample url:
+http://localhost:8083/wms/epsg4326/best/wms.cgi?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&FORMAT=image%2Fpng%3B%20mode%3Draw&TRANSPARENT=true&LAYERS=MODIS_Terra_L3_Sea_Ice_Daily&CRS=EPSG%3A4326&STYLES=&WIDTH=1024&HEIGHT=512&BBOX=-90%2C-180%2C90%2C180&time=2024-06-10
+
 ## Default Container Setup
 
 The default container WMS endpoint is at `http://localhost:8083/wms/epsg4326/best/wms.cgi`. Currently, it
