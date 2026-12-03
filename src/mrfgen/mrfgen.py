@@ -115,6 +115,8 @@ import numpy as np
 import rasterio
 from PIL import Image
 
+# mrfgen checks gdal.Open() results for None; keep that when GDAL 4.0 enables exceptions by default.
+gdal.DontUseExceptions()
 
 versionNumber = os.environ.get("ONEARTH_VERSION")
 oe_utils.basename = None
@@ -2487,10 +2489,7 @@ blocksize = str().join(["BLOCKSIZE=", mrf_blocksize])
 for i, tile in enumerate(alltiles):
 
     if tile.startswith("/vsi"):
-        try:
-            img = gdal.Open(tile)
-            img = None
-        except:
+        if gdal.Open(tile) is None:
             log_info_mssg("Missing input file: " + tile)
             log_sig_exit("ERROR", "Invalid input files", sigevent_url)
 
