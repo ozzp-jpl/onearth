@@ -31,6 +31,7 @@
 #include <endian.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace std;
@@ -445,14 +446,25 @@ static const char *fill_block(mrf_layout *layout, mrf_layout::filler &f,
         if (!message && !lock_tile(f, append, F_WRLCK))
             message = "Can't lock the cache";
         else if (!message) {
-            // GDAL keeps the index record it wrote in a buffer until its next index access,
-            // which the second read of the block triggers. Closing the dataset is the fallback.
-            for (int pass = 0; !message && pass < 3 && unchecked(index); pass++) {
-                if (2 == pass) {
+            // GDAL buffers what it writes. The index record reaches the file on its next
+            // index access, which a second read of the block triggers. The tile itself has
+            // to be in the data file before the lock is released, since the next append
+            // starts at the end of the file. Flushing, then closing the dataset, make sure.
+            auto stored = [&]() {
+                struct stat st;
+                return !unchecked(index) && (0 == index.size || (layout->data_fd >= 0
+                    && 0 == fstat(layout->data_fd, &st)
+                    && static_cast<apr_uint64_t>(st.st_size) >= index.offset + index.size));
+            };
+            for (int pass = 0; !message && pass < 4 && !stored(); pass++) {
+                if (3 == pass) {
                     GDALClose(f.store_ds);
                     f.store_ds = nullptr;
                     if (!open_filler(layout, f))
                         message = "GDAL can't reopen the cache";
+                }
+                else if (2 == pass) {
+                    GDALFlushCache(f.store_ds);
                 }
                 else if (CE_None !=
                     read_block(f.store_ds, job->level, job->xblk, job->yblk, buffer)) {
@@ -462,6 +474,8 @@ static const char *fill_block(mrf_layout *layout, mrf_layout::filler &f,
                 if (!message && !read_index(layout, job->tidx_offset, index))
                     message = "Index read error";
             }
+            if (!message && !stored())
+                message = "The tile GDAL stored is not in the cache files";
             lock_tile(f, append, F_UNLCK);
         }
         VSIFree(buffer);
@@ -612,6 +626,9 @@ static int handler(request_rec *r) {
     apr_size_t size = static_cast<apr_size_t>(index.size);
     storage_manager img(apr_palloc(r->pool, size), size);
     SERR_IF(!img.buffer, "Memory allocation error in mod_gdal_mrf");
+    // Another process might have created the data file of the cache
+    if (layout->data_fd < 0 && layout->cached)
+        layout->open_files();
     REQ_NF_IF(layout->data_fd < 0);
     REQ_NF_IF(static_cast<ssize_t>(size) !=
         pread(layout->data_fd, img.buffer, size, static_cast<off_t>(index.offset)));
