@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+#
+# Tests for mod_gdal_mrf
+# Static MRFs are served by mod_mrf and by mod_gdal_mrf, the responses have to be identical
+#
+
+import os
+import sys
+import unittest
+import xmlrunner
+from optparse import OptionParser
+import shutil
+import requests
+from osgeo import gdal
+from oe_test_utils import restart_apache, make_dir_tree
+
+APACHE_CONFIG_DIR = "/etc/httpd/conf.d"
+
+START_SERVER = False
+
+TEST_DATA_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# MRF header, relative to the test folder, and the data file extension
+TEST_MRFS = [
+    ('mapserver_test_data/test_imagery/test_static_jpg/test_static_jpg', '.pjg'),
+    ('mapserver_test_data/test_imagery/snap_test_3a/snap_test_3a-2015001000000', '.pjg'),
+    ('mapserver_test_data/test_imagery/test_zenjpeg_ZENJPEG/2012/test_zenjpeg_ZENJPEG-2012053000000', '.pjg'),
+    ('convert_mrf_files/source_png_mrf/mrf_convert_src', '.ppg'),
+]
+
+APACHE_HEADER = """<IfModule !mrf_module>
+   LoadModule mrf_module modules/mod_mrf.so
+</IfModule>
+
+<IfModule !gdal_mrf_module>
+   LoadModule gdal_mrf_module modules/mod_gdal_mrf.so
+</IfModule>
+
+<IfModule !receive_module>
+    LoadModule receive_module modules/mod_receive.so
+</IfModule>
+
+<Directory {root}>
+    Require all granted
+</Directory>
+
+Alias /test_mod_gdal_mrf {root}
+"""
+
+APACHE_LAYER = """
+<Directory {root}/mrf/{name}>
+    MRF_ConfigurationFile {root}/mrf/{name}/layer.config
+    MRF_RegExp {name}
+</Directory>
+
+<Directory {root}/gdal/{name}>
+    GDAL_MRF_ConfigurationFile {root}/gdal/{name}/layer.config
+    GDAL_MRF_RegExp {name}
+</Directory>
+"""
+
+MOD_MRF_CONFIG = """Size {x} {y} 1 {bands}
+PageSize {px} {py} 1 {bands}
+SkippedLevels {skip}
+ETagSeed abcde
+IndexFile {mrf}.idx
+DataFile {mrf}{ext}
+{empty}
+"""
+
+MOD_GDAL_MRF_CONFIG = """MRF {mrf}.mrf
+SkippedLevels {skip}
+ETagSeed abcde
+{empty}
+"""
+
+COMPARED_HEADERS = ('ETag', 'Content-Type', 'Content-Length',
+                    'Access-Control-Allow-Origin', 'Access-Control-Expose-Headers')
+
+
+class TestModGdalMrf(unittest.TestCase):
+    @classmethod
+    def setUpClass(self):
+        self.root = '/build/test/ci_tests/tmp/mod_gdal_mrf_test'
+        make_dir_tree(self.root, ignore_existing=True)
+        empty_tile = os.path.join(self.root, 'empty.bin')
+        with open(empty_tile, 'wb') as f:
+            f.write(b'EMPTYTILE' * 10)
+
+        apache_config = APACHE_HEADER.format(root=self.root)
+        # (name, [(width, height) in tiles per served level, top first])
+        self.layers = []
+        for i, (mrf, ext) in enumerate(TEST_MRFS):
+            mrf = os.path.join(TEST_DATA_DIR, mrf)
+            ds = gdal.Open(mrf + '.mrf')
+            band = ds.GetRasterBand(1)
+            px, py = band.GetBlockSize()
+            sizes = [(band.XSize, band.YSize)] + [
+                (band.GetOverview(k).XSize, band.GetOverview(k).YSize)
+                for k in range(band.GetOverviewCount())]
+            levels = [((x + px - 1) // px, (y + py - 1) // py) for x, y in sizes][::-1]
+            skip = 1 if len(levels) > 2 else 0
+            name = 'layer{}'.format(i)
+            values = {'x': ds.RasterXSize, 'y': ds.RasterYSize, 'bands': ds.RasterCount,
+                      'px': px, 'py': py, 'skip': skip, 'mrf': mrf, 'ext': ext,
+                      # Every other layer has an empty tile, the others return 404
+                      'empty': 'EmptyTile ' + empty_tile if i % 2 else ''}
+            for module, template in (('mrf', MOD_MRF_CONFIG), ('gdal', MOD_GDAL_MRF_CONFIG)):
+                path = os.path.join(self.root, module, name)
+                make_dir_tree(path, ignore_existing=True)
+                with open(os.path.join(path, 'layer.config'), 'w') as f:
+                    f.write(template.format(**values))
+            apache_config += APACHE_LAYER.format(root=self.root, name=name)
+            self.layers.append((name, levels[skip:]))
+
+        self.apache_config_path = os.path.join(APACHE_CONFIG_DIR, 'test_mod_gdal_mrf.conf')
+        with open(self.apache_config_path, 'w+') as f:
+            f.write(apache_config)
+        restart_apache()
+
+    def compare(self, name, tile, headers=None):
+        responses = [requests.get('http://localhost/test_mod_gdal_mrf/{}/{}/{}'.format(
+            module, name, tile), headers=headers) for module in ('mrf', 'gdal')]
+        ref, out = responses
+        msg = 'mod_gdal_mrf differs from mod_mrf for {} {}'.format(name, tile)
+        self.assertEqual(ref.status_code, out.status_code, msg)
+        for h in COMPARED_HEADERS:
+            self.assertEqual(ref.headers.get(h), out.headers.get(h), msg + ', header ' + h)
+        if ref.status_code < 400:
+            self.assertEqual(ref.content, out.content, msg)
+        return ref
+
+    def test_tiles_match_mod_mrf(self):
+        served = 0
+        for name, levels in self.layers:
+            for l, (w, h) in enumerate(levels):
+                step = max(1, (w * h) // 200)
+                for k in range(0, w * h, step):
+                    served += self.compare(name, '{}/{}/{}'.format(l, k // w, k % w)).status_code == 200
+        self.assertGreater(served, 0, 'No tile was served')
+
+    def test_out_of_bounds_match_mod_mrf(self):
+        for name, levels in self.layers:
+            for l, (w, h) in enumerate(levels):
+                for tile in ('{}/{}/0'.format(l, h), '{}/0/{}'.format(l, w), '{}/-1/0'.format(l)):
+                    self.assertGreaterEqual(self.compare(name, tile).status_code, 400)
+            self.assertGreaterEqual(self.compare(name, '{}/0/0'.format(len(levels))).status_code, 400)
+            # Malformed requests, only required to behave as mod_mrf does
+            for tile in ('-1/0/0', 'x/0/0', '0/0'):
+                self.compare(name, tile)
+
+    def test_etag_match_mod_mrf(self):
+        for name, levels in self.layers:
+            etag = self.compare(name, '0/0/0').headers.get('ETag')
+            self.assertIsNotNone(etag)
+            self.assertEqual(
+                self.compare(name, '0/0/0', {'If-None-Match': etag}).status_code, 304)
+
+    @classmethod
+    def tearDownClass(self):
+        if not START_SERVER:
+            os.remove(self.apache_config_path)
+            shutil.rmtree(self.root)
+
+
+class TestModGdalMrfCached(unittest.TestCase):
+    """An MRF with a cached source: tiles are read from the source by GDAL on the
+    first request, stored in the cache MRF and served from there afterwards."""
+
+    @classmethod
+    def setUpClass(self):
+        self.root = '/build/test/ci_tests/tmp/mod_gdal_mrf_cached_test'
+        make_dir_tree(self.root, ignore_existing=True)
+        source = os.path.join(TEST_DATA_DIR, TEST_MRFS[0][0] + '.mrf')
+        self.cache = os.path.join(self.root, 'cache')
+        gdal.Translate(self.cache + '.mrf', source, format='MRF', creationOptions=[
+            'COMPRESS=PNG', 'UNIFORM_SCALE=2', 'NOCOPY=true', 'CACHEDSOURCE=' + source])
+        ds = gdal.Open(self.cache + '.mrf')
+        band = ds.GetRasterBand(1)
+        px, py = band.GetBlockSize()
+        self.level = band.GetOverviewCount()
+        self.width = (band.XSize + px - 1) // px
+        self.height = (band.YSize + py - 1) // py
+        ds = None
+        # httpd creates the index and data files of the cache
+        os.chmod(self.root, 0o777)
+        with open(os.path.join(self.root, 'layer.config'), 'w') as f:
+            f.write('MRF {}.mrf\n'.format(self.cache))
+        self.apache_config_path = os.path.join(APACHE_CONFIG_DIR, 'test_mod_gdal_mrf_cached.conf')
+        with open(self.apache_config_path, 'w+') as f:
+            f.write(APACHE_HEADER.format(root=self.root).replace(
+                '/test_mod_gdal_mrf ', '/test_mod_gdal_mrf_cached ') + """
+<Directory {root}/cached>
+    GDAL_MRF_ConfigurationFile {root}/layer.config
+    GDAL_MRF_RegExp cached
+</Directory>
+""".format(root=self.root))
+        make_dir_tree(os.path.join(self.root, 'cached'), ignore_existing=True)
+        restart_apache()
+
+    def get(self, tile):
+        row, col = tile
+        return requests.get('http://localhost/test_mod_gdal_mrf_cached/cached/{}/{}/{}'.format(
+            self.level, row, col))
+
+    def test_concurrent_fill_stores_each_tile_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        tiles = [(row, col) for row in range(min(self.height, 3))
+                 for col in range(min(self.width, 4))]
+        with ThreadPoolExecutor(32) as executor:
+            cold = list(executor.map(self.get, tiles * 8))
+        bodies = {}
+        for tile, response in zip(tiles * 8, cold):
+            self.assertEqual(response.status_code, 200, tile)
+            self.assertEqual(response.headers['Content-Type'], 'image/png')
+            self.assertEqual(bodies.setdefault(tile, response.content), response.content,
+                             'Different responses for tile {}'.format(tile))
+        # Every tile is appended to the cache data file once
+        data_size = os.path.getsize(self.cache + '.ppg')
+        self.assertEqual(data_size, sum(len(body) for body in bodies.values()))
+
+        for tile in tiles:
+            warm = self.get(tile)
+            self.assertEqual(warm.status_code, 200)
+            self.assertEqual(warm.content, bodies[tile])
+        self.assertEqual(data_size, os.path.getsize(self.cache + '.ppg'))
+
+        # The cached tiles hold the pixels of the source
+        source = gdal.Open(os.path.join(TEST_DATA_DIR, TEST_MRFS[0][0] + '.mrf'))
+        for tile in tiles[:2]:
+            gdal.FileFromMemBuffer('/vsimem/cached_tile.png', bodies[tile])
+            served = gdal.Open('/vsimem/cached_tile.png')
+            xsize, ysize = served.RasterXSize, served.RasterYSize
+            expected = source.ReadRaster(tile[1] * xsize, tile[0] * ysize, xsize, ysize)
+            self.assertEqual(served.ReadRaster(), expected)
+            served = None
+            gdal.Unlink('/vsimem/cached_tile.png')
+
+    @classmethod
+    def tearDownClass(self):
+        if not START_SERVER:
+            os.remove(self.apache_config_path)
+            shutil.rmtree(self.root)
+
+
+if __name__ == '__main__':
+    # Parse options before running tests
+    parser = OptionParser()
+    parser.add_option(
+        '-o',
+        '--output',
+        action='store',
+        type='string',
+        dest='outfile',
+        default='test_mod_gdal_mrf_results.xml',
+        help='Specify XML output file (default is test_mod_gdal_mrf_results.xml'
+    )
+
+    parser.add_option(
+        '-s',
+        '--start_server',
+        action='store_true',
+        dest='start_server',
+        help='Start server but do not clean up')
+    (options, args) = parser.parse_args()
+
+    START_SERVER = options.start_server
+
+    # Have to delete the arguments as they confuse unittest
+    del sys.argv[1:]
+
+    with open(options.outfile, 'wb') as f:
+        print('\nStoring test results in "{0}"'.format(options.outfile))
+        unittest.main(testRunner=xmlrunner.XMLTestRunner(output=f))
