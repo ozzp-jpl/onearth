@@ -266,6 +266,14 @@ static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
     string comp(CPLSPrintf("%s", GDALGetMetadataItem(ds, "COMPRESSION", "IMAGE_STRUCTURE")
         ? GDALGetMetadataItem(ds, "COMPRESSION", "IMAGE_STRUCTURE") : ""));
 
+    // The index of a band separate MRF has a record per band, which has no tile request
+    const char *interleave = GDALGetMetadataItem(ds, "INTERLEAVE", "IMAGE_STRUCTURE");
+    if (GDALGetRasterCount(ds) > 1 && interleave && EQUAL(interleave, "BAND")) {
+        layout->error = string("Band separate MRF is not supported, ") + cfg->mrf;
+        GDALClose(ds);
+        return layout;
+    }
+
     apr_uint64_t first = 0;
     int n_levels = band ? 1 + GDALGetOverviewCount(band) : 0;
     for (int i = 0; i < n_levels; i++) {
