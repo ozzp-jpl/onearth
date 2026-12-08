@@ -275,6 +275,8 @@ static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
         return layout;
     }
 
+    // A level with tiles that extend past the raster
+    bool clipped = false;
     apr_uint64_t first = 0;
     int n_levels = band ? 1 + GDALGetOverviewCount(band) : 0;
     for (int i = 0; i < n_levels; i++) {
@@ -286,6 +288,8 @@ static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
             layout->error = string("Can't get the block size of ") + cfg->mrf;
             break;
         }
+        if (GDALGetRasterBandXSize(b) % bx || GDALGetRasterBandYSize(b) % by)
+            clipped = true;
         level_t level;
         level.w = (GDALGetRasterBandXSize(b) + bx - 1) / bx;
         level.h = (GDALGetRasterBandYSize(b) + by - 1) / by;
@@ -324,6 +328,10 @@ static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
     // GDAL fills the cache in the files named by the header
     if (cached && (cfg->idx || cfg->data))
         layout->error = "IndexFile and DataFile can't be set for a caching MRF, " + mrf;
+    // GDAL might not initialize the part of a pixel interleaved tile outside of the raster
+    else if (cached && clipped && GDALGetRasterCount(ds) > 1)
+        layout->error = "A caching MRF with more than one band needs the size of every level "
+            "to be a multiple of the tile size, " + mrf;
     else if (cached) {
         layout->cached = true;
         layout->lock_name = layout->idx_name + ".lock";

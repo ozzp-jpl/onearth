@@ -4,7 +4,7 @@ An Apache module that serves tiles from MRF files, using the GDAL MRF driver to 
 
 The MRF header is opened once per process through GDAL. The raster size, page size and overview levels come from the GDAL dataset, so they are not repeated in the module configuration. A tile request `.../level/row/column` is mapped to an overview band and a block of that band, and the tile is returned exactly as it is stored in the MRF data file, without decoding.
 
-Current scope: static MRFs and caching MRFs, with local index and data files. Data files read by range requests (`Redirect`), canned indexes and the `M` (third dimension) parameter are not supported yet. Band separate MRFs are refused. MVT MRFs cannot be opened by GDAL and have to be served by mod_mrf.
+Current scope: static MRFs and caching MRFs, with local index and data files. Data files read by range requests (`Redirect`), canned indexes and the `M` (third dimension) parameter are not supported yet. Band separate MRFs are refused. A caching MRF with more than one band is refused when any of its levels has a size that is not a multiple of the tile size, because GDAL does not initialize all of a pixel interleaved tile that extends past the raster. MVT MRFs cannot be opened by GDAL and have to be served by mod_mrf.
 
 ## Caching MRFs
 

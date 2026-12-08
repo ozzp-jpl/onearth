@@ -185,10 +185,16 @@ class TestModGdalMrfCached(unittest.TestCase):
     def setUpClass(self):
         self.root = '/build/test/ci_tests/tmp/mod_gdal_mrf_cached_test'
         make_dir_tree(self.root, ignore_existing=True)
-        source = os.path.join(TEST_DATA_DIR, TEST_MRFS[0][0] + '.mrf')
+        rgb_source = os.path.join(TEST_DATA_DIR, TEST_MRFS[0][0] + '.mrf')
+        # One band, a cache with more bands and tiles past the raster edge is refused
+        self.source = os.path.join(self.root, 'source.vrt')
+        gdal.Translate(self.source, rgb_source, format='VRT', bandList=[1])
         self.cache = os.path.join(self.root, 'cache')
-        gdal.Translate(self.cache + '.mrf', source, format='MRF', creationOptions=[
-            'COMPRESS=PNG', 'UNIFORM_SCALE=2', 'NOCOPY=true', 'CACHEDSOURCE=' + source])
+        gdal.Translate(self.cache + '.mrf', self.source, format='MRF', creationOptions=[
+            'COMPRESS=PNG', 'UNIFORM_SCALE=2', 'NOCOPY=true', 'CACHEDSOURCE=' + self.source])
+        gdal.Translate(os.path.join(self.root, 'rgb.mrf'), rgb_source, format='MRF',
+                       creationOptions=['COMPRESS=PNG', 'UNIFORM_SCALE=2', 'NOCOPY=true',
+                                        'CACHEDSOURCE=' + rgb_source])
         ds = gdal.Open(self.cache + '.mrf')
         band = ds.GetRasterBand(1)
         px, py = band.GetBlockSize()
@@ -200,6 +206,8 @@ class TestModGdalMrfCached(unittest.TestCase):
         os.chmod(self.root, 0o777)
         with open(os.path.join(self.root, 'layer.config'), 'w') as f:
             f.write('MRF {}.mrf\n'.format(self.cache))
+        with open(os.path.join(self.root, 'rgb.config'), 'w') as f:
+            f.write('MRF {}\n'.format(os.path.join(self.root, 'rgb.mrf')))
         self.apache_config_path = os.path.join(APACHE_CONFIG_DIR, 'test_mod_gdal_mrf_cached.conf')
         with open(self.apache_config_path, 'w+') as f:
             f.write(APACHE_HEADER.format(root=self.root).replace(
@@ -208,8 +216,14 @@ class TestModGdalMrfCached(unittest.TestCase):
     GDAL_MRF_ConfigurationFile {root}/layer.config
     GDAL_MRF_RegExp cached
 </Directory>
+
+<Directory {root}/rgb>
+    GDAL_MRF_ConfigurationFile {root}/rgb.config
+    GDAL_MRF_RegExp rgb
+</Directory>
 """.format(root=self.root))
         make_dir_tree(os.path.join(self.root, 'cached'), ignore_existing=True)
+        make_dir_tree(os.path.join(self.root, 'rgb'), ignore_existing=True)
         restart_apache()
 
     def get(self, tile):
@@ -240,7 +254,7 @@ class TestModGdalMrfCached(unittest.TestCase):
         self.assertEqual(data_size, os.path.getsize(self.cache + '.ppg'))
 
         # The cached tiles hold the pixels of the source
-        source = gdal.Open(os.path.join(TEST_DATA_DIR, TEST_MRFS[0][0] + '.mrf'))
+        source = gdal.Open(self.source)
         for tile in tiles[:2]:
             gdal.FileFromMemBuffer('/vsimem/cached_tile.png', bodies[tile])
             served = gdal.Open('/vsimem/cached_tile.png')
@@ -249,6 +263,20 @@ class TestModGdalMrfCached(unittest.TestCase):
             self.assertEqual(served.ReadRaster(), expected)
             served = None
             gdal.Unlink('/vsimem/cached_tile.png')
+
+    def test_multiband_cache_with_clipped_tiles_is_refused(self):
+        # The low resolution levels of this three band cache have tiles larger than the raster
+        response = requests.get(
+            'http://localhost/test_mod_gdal_mrf_cached/rgb/{}/0/0'.format(self.level))
+        self.assertEqual(response.status_code, 500)
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'rgb.ppg')))
+
+    def test_multiband_cache_with_clipped_tiles_is_refused(self):
+        # The low resolution levels of this three band cache have tiles larger than the raster
+        response = requests.get(
+            'http://localhost/test_mod_gdal_mrf_cached/rgb/{}/0/0'.format(self.level))
+        self.assertEqual(response.status_code, 500)
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'rgb.ppg')))
 
     @classmethod
     def tearDownClass(self):
