@@ -212,8 +212,9 @@ static const char *data_ext(const char *comp) {
     return nullptr;
 }
 
-// A file name from the MRF header, relative names are relative to the header
-// If it is not in the header, the header name with a different extension
+// A file name from the MRF header, resolved the way the GDAL MRF driver does it:
+// only a plain name, or one that starts with dots and a slash, is relative to the header.
+// If it is not in the header, the header name with the last characters replaced by ext
 static string header_fname(CPLXMLNode *raster, const char *token,
     const string &mrf, const char *ext)
 {
@@ -221,16 +222,17 @@ static string header_fname(CPLXMLNode *raster, const char *token,
     if (fn.empty()) {
         if (!ext)
             return fn;
-        size_t dot = mrf.find_last_of('.');
-        size_t slash = mrf.find_last_of('/');
-        if (dot == string::npos || (slash != string::npos && dot < slash))
-            return mrf + ext;
-        return mrf.substr(0, dot) + ext;
+        size_t extlen = strlen(ext);
+        if (mrf.size() < extlen)
+            return ext;
+        return mrf.substr(0, mrf.size() - extlen) + ext;
     }
-    size_t slash = mrf.find_last_of('/');
-    if (fn[0] == '/' || slash == string::npos)
+    size_t slash = fn.find_first_of("\\/");
+    if (0 == slash || (2 == slash && ':' == fn[1])
+        || (slash != string::npos && slash != fn.find_first_not_of('.'))
+        || mrf.find_first_of("\\/") == string::npos)
         return fn;
-    return mrf.substr(0, slash + 1) + fn;
+    return mrf.substr(0, mrf.find_last_of("\\/") + 1) + fn;
 }
 
 // With caching the MRF driver stores what it reads from a cached source, otherwise it
