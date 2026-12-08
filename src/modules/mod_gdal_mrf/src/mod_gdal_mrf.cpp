@@ -320,7 +320,10 @@ static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
         return layout;
     }
 
-    if (cached) {
+    // GDAL fills the cache in the files named by the header
+    if (cached && (cfg->idx || cfg->data))
+        layout->error = "IndexFile and DataFile can't be set for a caching MRF, " + mrf;
+    else if (cached) {
         layout->cached = true;
         layout->lock_name = layout->idx_name + ".lock";
         int lock_fd = open(layout->lock_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -338,16 +341,18 @@ static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
     return layout;
 }
 
-// The MRF structure is read once per process and MRF header file
+// The MRF structure is read once per process and set of MRF, index and data files
 static shared_ptr<mrf_layout> get_layout(const gdal_mrf_conf *cfg) {
     static mutex mx;
     static map<string, shared_ptr<mrf_layout>> layouts;
     lock_guard<mutex> lock(mx);
-    auto it = layouts.find(cfg->mrf);
+    string key = string(cfg->mrf) + '\n' + (cfg->idx ? cfg->idx : "") + '\n'
+        + (cfg->data ? cfg->data : "");
+    auto it = layouts.find(key);
     if (it != layouts.end())
         return it->second;
     auto layout = load_layout(cfg);
-    layouts[cfg->mrf] = layout;
+    layouts[key] = layout;
     return layout;
 }
 
