@@ -52,7 +52,7 @@ Optional, defaults to 0. Number of levels at the top of the MRF pyramid that are
 
 **FillGroup** _N_
 
-Optional, defaults to 2. Positive integer tile-block width and height for cache-fill affinity. Tiles in the same `N`×`N` block at a level are filled serially by the same fill thread while that group has pending work, allowing GDAL to reuse that thread's source-read cache.
+Optional, defaults to 4. Positive integer tile-block width and height for cache-fill affinity. Tiles in the same `N`×`N` block at a level are filled serially by the same fill thread while that group has pending work, allowing GDAL to reuse that thread's source-read cache.
 
 **GDALConfig** _KEY VALUE_
 

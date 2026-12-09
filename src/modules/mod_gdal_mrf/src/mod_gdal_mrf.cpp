@@ -143,7 +143,7 @@ struct mrf_layout {
     // Bytes of one decoded block, for the buffer GDAL reads into
     size_t block_bytes;
 
-    mrf_layout() : zsize(1), idx_fd(-1), data_fd(-1), cached(false), fill_group_size(2),
+    mrf_layout() : zsize(1), idx_fd(-1), data_fd(-1), cached(false), fill_group_size(4),
         stop(false), block_bytes(0) {}
     ~mrf_layout() {
         {
@@ -188,7 +188,7 @@ APLOG_USE_MODULE(gdal_mrf);
 
 static void *create_dir_config(apr_pool_t *p, char *dummy) {
     auto *c = static_cast<gdal_mrf_conf *>(apr_pcalloc(p, sizeof(gdal_mrf_conf)));
-    c->fill_group = 2;
+    c->fill_group = 4;
     c->gdal_config = apr_array_make(p, 0, sizeof(gdal_config_option));
     return c;
 }
