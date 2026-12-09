@@ -605,12 +605,12 @@ static const char *fill_block(mrf_layout *layout, mrf_layout::filler &f,
     return message;
 }
 
-static void fill_thread(mrf_layout *layout, size_t slot_index) {
+static void fill_thread(mrf_layout *layout, mrf_layout::filler_slot *slot_ptr) {
     for (const auto &option : layout->gdal_config)
         CPLSetThreadLocalConfigOption(option.first.c_str(), option.second.c_str());
 
     mrf_layout::filler f = { nullptr, nullptr, -1 };
-    auto &slot = *layout->fill_slots[slot_index];
+    auto &slot = *slot_ptr;
     unique_lock<mutex> lock(layout->fill_mx);
     for (;;) {
         slot.cv.wait(lock, [layout, &slot] {
@@ -676,7 +676,8 @@ static const char *fill_tile(mrf_layout *layout, mrf_layout::fill_job &job) {
         layout->fill_slots.emplace_back(
             unique_ptr<mrf_layout::filler_slot>(new mrf_layout::filler_slot()));
         selected = layout->fill_slots.size() - 1;
-        layout->fill_slots[selected]->worker = thread(fill_thread, layout, selected);
+        auto *slot_ptr = layout->fill_slots[selected].get();
+        slot_ptr->worker = thread(fill_thread, layout, slot_ptr);
     }
     if (selected == layout->fill_slots.size()) {
         selected = 0;
