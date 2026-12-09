@@ -19,6 +19,7 @@
 #
 
 import os
+import re
 import sys
 import unittest
 import xmlrunner
@@ -29,6 +30,7 @@ from osgeo import gdal
 from oe_test_utils import restart_apache, make_dir_tree
 
 APACHE_CONFIG_DIR = "/etc/httpd/conf.d"
+APACHE_ERROR_LOG = "/etc/httpd/logs/error_log"
 
 START_SERVER = False
 
@@ -189,6 +191,10 @@ class TestModGdalMrfCached(unittest.TestCase):
         # One band, a cache with more bands and tiles past the raster edge is refused
         self.source = os.path.join(self.root, 'source.vrt')
         gdal.Translate(self.source, rgb_source, format='VRT', bandList=[1])
+        group_source_file = os.path.join(
+            TEST_DATA_DIR, TEST_MRFS[3][0] + '.mrf')
+        self.group_source = os.path.join(self.root, 'group_source.vrt')
+        gdal.Translate(self.group_source, group_source_file, format='VRT', bandList=[1])
         self.cache = os.path.join(self.root, 'cache')
         gdal.Translate(self.cache + '.mrf', self.source, format='MRF', creationOptions=[
             'COMPRESS=PNG', 'UNIFORM_SCALE=2', 'NOCOPY=true', 'CACHEDSOURCE=' + self.source])
@@ -208,9 +214,38 @@ class TestModGdalMrfCached(unittest.TestCase):
             f.write('MRF {}.mrf\n'.format(self.cache))
         with open(os.path.join(self.root, 'rgb.config'), 'w') as f:
             f.write('MRF {}\n'.format(os.path.join(self.root, 'rgb.mrf')))
+
+        self.extra_caches = {}
+        extra_configs = [
+            ('plain', []),
+            ('debug', ['GDALConfig CPL_DEBUG ON']),
+            ('fill_group_1', ['FillGroup 1']),
+            ('fill_group_2', ['FillGroup 2']),
+            ('fill_group_4', ['FillGroup 4']),
+        ]
+        for name, directives in extra_configs:
+            path = os.path.join(self.root, name)
+            make_dir_tree(path, ignore_existing=True)
+            os.chmod(path, 0o777)
+            cache = os.path.join(path, 'cache')
+            gdal.Translate(cache + '.mrf', self.group_source, format='MRF', creationOptions=[
+                'COMPRESS=PNG', 'UNIFORM_SCALE=2', 'NOCOPY=true',
+                'CACHEDSOURCE=' + self.group_source])
+            with open(os.path.join(path, 'layer.config'), 'w') as f:
+                f.write('MRF {}.mrf\n'.format(cache))
+                f.writelines('{}\n'.format(directive) for directive in directives)
+            self.extra_caches[name] = cache
+        group_ds = gdal.Open(self.extra_caches['fill_group_1'] + '.mrf')
+        group_band = group_ds.GetRasterBand(1)
+        group_px, group_py = group_band.GetBlockSize()
+        self.group_level = group_band.GetOverviewCount()
+        self.group_width = (group_band.XSize + group_px - 1) // group_px
+        self.group_height = (group_band.YSize + group_py - 1) // group_py
+        group_ds = None
+
         self.apache_config_path = os.path.join(APACHE_CONFIG_DIR, 'test_mod_gdal_mrf_cached.conf')
         with open(self.apache_config_path, 'w+') as f:
-            f.write(APACHE_HEADER.format(root=self.root).replace(
+            apache_config = APACHE_HEADER.format(root=self.root).replace(
                 '/test_mod_gdal_mrf ', '/test_mod_gdal_mrf_cached ') + """
 <Directory {root}/cached>
     GDAL_MRF_ConfigurationFile {root}/layer.config
@@ -221,7 +256,15 @@ class TestModGdalMrfCached(unittest.TestCase):
     GDAL_MRF_ConfigurationFile {root}/rgb.config
     GDAL_MRF_RegExp rgb
 </Directory>
-""".format(root=self.root))
+""".format(root=self.root)
+            for name in self.extra_caches:
+                apache_config += """
+<Directory {root}/{name}>
+    GDAL_MRF_ConfigurationFile {root}/{name}/layer.config
+    GDAL_MRF_RegExp {name}
+</Directory>
+""".format(root=self.root, name=name)
+            f.write(apache_config)
         make_dir_tree(os.path.join(self.root, 'cached'), ignore_existing=True)
         make_dir_tree(os.path.join(self.root, 'rgb'), ignore_existing=True)
         restart_apache()
@@ -230,6 +273,25 @@ class TestModGdalMrfCached(unittest.TestCase):
         row, col = tile
         return requests.get('http://localhost/test_mod_gdal_mrf_cached/cached/{}/{}/{}'.format(
             self.level, row, col))
+
+    def get_from(self, layer, tile, level=None):
+        row, col = tile
+        if level is None:
+            level = self.level
+        return requests.get(
+            'http://localhost/test_mod_gdal_mrf_cached/{}/{}/{}/{}'.format(
+                layer, level, row, col))
+
+    @staticmethod
+    def error_log_since(offset):
+        with open(APACHE_ERROR_LOG, 'rb') as error_log:
+            error_log.seek(offset)
+            return error_log.read().decode('utf-8', errors='replace')
+
+    @staticmethod
+    def gdal_debug_lines(log):
+        return [line for line in log.splitlines()
+                if re.search(r'\b(?:GDAL|MRF|GTiff):', line)]
 
     def test_concurrent_fill_stores_each_tile_once(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -263,6 +325,50 @@ class TestModGdalMrfCached(unittest.TestCase):
             self.assertEqual(served.ReadRaster(), expected)
             served = None
             gdal.Unlink('/vsimem/cached_tile.png')
+
+    def test_fill_group_concurrent_cold_fills(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.assertGreaterEqual(self.group_width, 4)
+        self.assertGreaterEqual(self.group_height, 4)
+        tiles = [(row, col) for row in range(4) for col in range(4)]
+        reference = {}
+        for group in (2, 1, 4):
+            cache = self.extra_caches['fill_group_{}'.format(group)]
+            with ThreadPoolExecutor(32) as executor:
+                cold = list(executor.map(
+                    lambda tile: self.get_from(
+                        'fill_group_{}'.format(group), tile, self.group_level),
+                    tiles * 8))
+            bodies = {}
+            for tile, response in zip(tiles * 8, cold):
+                self.assertEqual(response.status_code, 200, tile)
+                self.assertEqual(response.headers['Content-Type'], 'image/png')
+                expected = reference.setdefault(tile, response.content)
+                self.assertEqual(response.content, expected, 'Different response for {}'.format(tile))
+                bodies[tile] = response.content
+
+            data_size = os.path.getsize(cache + '.ppg')
+            self.assertEqual(data_size, sum(len(body) for body in bodies.values()))
+            for tile in tiles:
+                warm = self.get_from(
+                    'fill_group_{}'.format(group), tile, self.group_level)
+                self.assertEqual(warm.status_code, 200)
+                self.assertEqual(warm.content, reference[tile])
+            self.assertEqual(data_size, os.path.getsize(cache + '.ppg'))
+
+    def test_gdal_config_reaches_fill_threads(self):
+        plain_offset = os.path.getsize(APACHE_ERROR_LOG)
+        plain = self.get_from('plain', (0, 0), self.group_level)
+        self.assertEqual(plain.status_code, 200)
+        plain_lines = self.gdal_debug_lines(self.error_log_since(plain_offset))
+        self.assertFalse(plain_lines, 'GDAL debug output without GDALConfig: {}'.format(plain_lines))
+
+        debug_offset = os.path.getsize(APACHE_ERROR_LOG)
+        debug = self.get_from('debug', (0, 0), self.group_level)
+        self.assertEqual(debug.status_code, 200)
+        debug_lines = self.gdal_debug_lines(self.error_log_since(debug_offset))
+        self.assertTrue(debug_lines, 'No GDAL debug output from the configured fill thread')
 
     def test_multiband_cache_with_clipped_tiles_is_refused(self):
         # The low resolution levels of this three band cache have tiles larger than the raster

@@ -18,14 +18,18 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cctype>
+#include <climits>
 #include <condition_variable>
 #include <deque>
 #include <cstring>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <endian.h>
@@ -37,6 +41,11 @@
 using namespace std;
 NS_AHTSE_USE
 NS_ICD_USE
+
+struct gdal_config_option {
+    const char *key;
+    const char *value;
+};
 
 struct gdal_mrf_conf {
     // array of guard regexp, one of them has to match
@@ -51,6 +60,9 @@ struct gdal_mrf_conf {
 
     // Levels skipped at the top of the pyramid
     int skip;
+    int fill_group;
+
+    apr_array_header_t *gdal_config;
 
     apr_uint64_t seed;
     empty_conf_t missing;
@@ -81,42 +93,68 @@ struct mrf_layout {
     // shares the source dataset between the datasets opened by the same thread.
     // Each one has two datasets of the MRF: fetch_ds only reads the source, store_ds also
     // appends to the cache. The slow read from the source is then done without holding
-    // the lock that the append needs, and the two share the source dataset.
+    // the lock that the append needs, and the two share the source dataset. Tiles in a
+    // FillGroup block are routed to the same slot while it has pending work.
     struct filler {
         GDALDatasetH fetch_ds, store_ds;
         int lock_fd;
+    };
+    struct fill_group_key {
+        size_t level;
+        int x, y;
+
+        bool operator<(const fill_group_key &other) const {
+            if (level != other.level)
+                return level < other.level;
+            if (x != other.x)
+                return x < other.x;
+            return y < other.y;
+        }
     };
     // A tile to fill, which the request thread waits for
     struct fill_job {
         size_t level;
         int xblk, yblk;
+        fill_group_key group;
         apr_off_t tidx_offset;
         range_t index;
         const char *message;
         string gdal_error;
         bool done;
     };
+    struct filler_slot {
+        deque<fill_job *> jobs;
+        bool busy;
+        map<fill_group_key, int> pending;
+        condition_variable cv;
+        thread worker;
+
+        filler_slot() : busy(false) {}
+    };
     bool cached;
+    int fill_group_size;
+    vector<pair<string, string>> gdal_config;
     string lock_name;
     mutex fill_mx, files_mx;
-    condition_variable job_cv, done_cv;
-    deque<fill_job *> jobs;
-    vector<thread> fillers;
-    size_t idle_fillers;
+    condition_variable done_cv;
+    vector<unique_ptr<filler_slot>> fill_slots;
+    map<fill_group_key, size_t> home;
     bool stop;
     // Bytes of one decoded block, for the buffer GDAL reads into
     size_t block_bytes;
 
-    mrf_layout() : zsize(1), idx_fd(-1), data_fd(-1), cached(false), idle_fillers(0),
+    mrf_layout() : zsize(1), idx_fd(-1), data_fd(-1), cached(false), fill_group_size(2),
         stop(false), block_bytes(0) {}
     ~mrf_layout() {
         {
             lock_guard<mutex> lock(fill_mx);
             stop = true;
         }
-        job_cv.notify_all();
-        for (auto &t : fillers)
-            t.join();
+        for (auto &slot : fill_slots)
+            slot->cv.notify_all();
+        for (auto &slot : fill_slots)
+            if (slot->worker.joinable())
+                slot->worker.join();
         if (idx_fd >= 0) close(idx_fd);
         if (data_fd >= 0) close(data_fd);
     }
@@ -139,7 +177,7 @@ struct mrf_layout {
     }
 };
 
-// Threads filling the cache, per cached MRF and process. Each one opens the cached source
+// Threads filling the cache, per cached MRF and process. Each one opens the cached source.
 #define MAX_FILLERS 8
 
 extern module AP_MODULE_DECLARE_DATA gdal_mrf_module;
@@ -149,7 +187,10 @@ APLOG_USE_MODULE(gdal_mrf);
 #endif
 
 static void *create_dir_config(apr_pool_t *p, char *dummy) {
-    return apr_pcalloc(p, sizeof(gdal_mrf_conf));
+    auto *c = static_cast<gdal_mrf_conf *>(apr_pcalloc(p, sizeof(gdal_mrf_conf)));
+    c->fill_group = 2;
+    c->gdal_config = apr_array_make(p, 0, sizeof(gdal_config_option));
+    return c;
 }
 
 //
@@ -159,6 +200,44 @@ static void *create_dir_config(apr_pool_t *p, char *dummy) {
 // SkippedLevels, ETagSeed, EmptyTile : Same as mod_mrf
 // The raster size, page size and levels are read from the MRF by GDAL
 //
+struct gdal_config_parse_context {
+    apr_pool_t *pool;
+    apr_array_header_t *options;
+    const char *error;
+};
+
+static int parse_gdal_config(void *baton, const char *key, const char *value) {
+    if (!EQUAL(key, "GDALConfig"))
+        return 1;
+
+    auto *context = static_cast<gdal_config_parse_context *>(baton);
+    if (!value) {
+        context->error = "GDALConfig needs a key and a value";
+        return 0;
+    }
+    const char *key_start = value;
+    while (*key_start && isspace(static_cast<unsigned char>(*key_start)))
+        key_start++;
+    const char *key_end = key_start;
+    while (*key_end && !isspace(static_cast<unsigned char>(*key_end)))
+        key_end++;
+    const char *value_start = key_end;
+    while (*value_start && isspace(static_cast<unsigned char>(*value_start)))
+        value_start++;
+    const char *value_end = value + strlen(value);
+    while (value_end > value_start && isspace(static_cast<unsigned char>(value_end[-1])))
+        value_end--;
+    if (key_start == key_end || value_start == value_end) {
+        context->error = "GDALConfig needs a key and a value";
+        return 0;
+    }
+
+    auto *option = static_cast<gdal_config_option *>(apr_array_push(context->options));
+    option->key = apr_pstrndup(context->pool, key_start, key_end - key_start);
+    option->value = apr_pstrndup(context->pool, value_start, value_end - value_start);
+    return 1;
+}
+
 static const char *file_set(cmd_parms *cmd, void *dconf, const char *arg)
 {
     ap_assert(sizeof(apr_off_t) == 8);
@@ -183,6 +262,23 @@ static const char *file_set(cmd_parms *cmd, void *dconf, const char *arg)
         c->skip = int(apr_atoi64(line));
     if (c->skip < 0)
         return "Invalid SkippedLevels value";
+
+    if ((line = apr_table_get(kvp, "FillGroup"))) {
+        char *end = nullptr;
+        errno = 0;
+        long value = strtol(line, &end, 10);
+        while (end && isspace(static_cast<unsigned char>(*end)))
+            end++;
+        if (errno || end == line || !end || *end || value < 1 || value > INT_MAX)
+            return "Invalid FillGroup value";
+        c->fill_group = static_cast<int>(value);
+    }
+
+    c->gdal_config = apr_array_make(cmd->pool, 0, sizeof(gdal_config_option));
+    gdal_config_parse_context config_context = { cmd->pool, c->gdal_config, nullptr };
+    apr_table_do(parse_gdal_config, &config_context, kvp, nullptr);
+    if (config_context.error)
+        return config_context.error;
 
     if ((line = apr_table_get(kvp, "ETagSeed"))) {
         int flag;
@@ -253,6 +349,12 @@ static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
     call_once(registered, GDALAllRegister);
 
     auto layout = make_shared<mrf_layout>();
+    layout->fill_group_size = cfg->fill_group;
+    if (cfg->gdal_config) {
+        auto *options = reinterpret_cast<gdal_config_option *>(cfg->gdal_config->elts);
+        for (int i = 0; i < cfg->gdal_config->nelts; i++)
+            layout->gdal_config.emplace_back(options[i].key, options[i].value);
+    }
     GDALDatasetH ds = open_mrf(cfg->mrf);
     if (!ds) {
         layout->error = string("GDAL can't open ") + cfg->mrf + " as MRF: "
@@ -357,6 +459,16 @@ static shared_ptr<mrf_layout> get_layout(const gdal_mrf_conf *cfg) {
     lock_guard<mutex> lock(mx);
     string key = string(cfg->mrf) + '\n' + (cfg->idx ? cfg->idx : "") + '\n'
         + (cfg->data ? cfg->data : "");
+    key += "\nFillGroup:" + to_string(cfg->fill_group);
+    if (cfg->gdal_config) {
+        auto *options = reinterpret_cast<gdal_config_option *>(cfg->gdal_config->elts);
+        for (int i = 0; i < cfg->gdal_config->nelts; i++) {
+            key += "\nGDALConfig:" + to_string(strlen(options[i].key)) + ":";
+            key += options[i].key;
+            key += ":" + to_string(strlen(options[i].value)) + ":";
+            key += options[i].value;
+        }
+    }
     auto it = layouts.find(key);
     if (it != layouts.end())
         return it->second;
@@ -493,17 +605,22 @@ static const char *fill_block(mrf_layout *layout, mrf_layout::filler &f,
     return message;
 }
 
-static void fill_thread(mrf_layout *layout) {
+static void fill_thread(mrf_layout *layout, size_t slot_index) {
+    for (const auto &option : layout->gdal_config)
+        CPLSetThreadLocalConfigOption(option.first.c_str(), option.second.c_str());
+
     mrf_layout::filler f = { nullptr, nullptr, -1 };
+    auto &slot = *layout->fill_slots[slot_index];
     unique_lock<mutex> lock(layout->fill_mx);
     for (;;) {
-        layout->idle_fillers++;
-        layout->job_cv.wait(lock, [layout] { return layout->stop || !layout->jobs.empty(); });
-        layout->idle_fillers--;
+        slot.cv.wait(lock, [layout, &slot] {
+            return layout->stop || !slot.jobs.empty();
+        });
         if (layout->stop)
             break;
-        mrf_layout::fill_job *job = layout->jobs.front();
-        layout->jobs.pop_front();
+        mrf_layout::fill_job *job = slot.jobs.front();
+        slot.jobs.pop_front();
+        slot.busy = true;
         lock.unlock();
         job->message = fill_block(layout, f, job);
         if (job->message) {
@@ -512,22 +629,71 @@ static void fill_thread(mrf_layout *layout) {
             mrf_layout::close_filler(f);
         }
         lock.lock();
+        auto pending = slot.pending.find(job->group);
+        if (pending != slot.pending.end() && --pending->second == 0)
+            slot.pending.erase(pending);
+        slot.busy = false;
         job->done = true;
         layout->done_cv.notify_all();
     }
     lock.unlock();
     mrf_layout::close_filler(f);
+    for (const auto &option : layout->gdal_config)
+        CPLSetThreadLocalConfigOption(option.first.c_str(), nullptr);
 }
 
 // Waits for a filler thread to get the tile in the cache, returns an error message or null
 static const char *fill_tile(mrf_layout *layout, mrf_layout::fill_job &job) {
     job.message = nullptr;
     job.done = false;
+    job.group = { job.level, job.xblk / layout->fill_group_size,
+        job.yblk / layout->fill_group_size };
     unique_lock<mutex> lock(layout->fill_mx);
-    layout->jobs.push_back(&job);
-    if (layout->jobs.size() > layout->idle_fillers && layout->fillers.size() < MAX_FILLERS)
-        layout->fillers.emplace_back(fill_thread, layout);
-    layout->job_cv.notify_one();
+
+    size_t selected = layout->fill_slots.size();
+    auto home = layout->home.find(job.group);
+    if (home != layout->home.end() && home->second < layout->fill_slots.size()) {
+        auto &slot = *layout->fill_slots[home->second];
+        auto pending = slot.pending.find(job.group);
+        if (pending != slot.pending.end() && pending->second > 0)
+            selected = home->second;
+    }
+    if (selected == layout->fill_slots.size() && home != layout->home.end() &&
+        home->second < layout->fill_slots.size()) {
+        auto &slot = *layout->fill_slots[home->second];
+        if (slot.jobs.empty() && !slot.busy)
+            selected = home->second;
+    }
+    if (selected == layout->fill_slots.size()) {
+        for (size_t i = 0; i < layout->fill_slots.size(); i++) {
+            if (layout->fill_slots[i]->jobs.empty() && !layout->fill_slots[i]->busy) {
+                selected = i;
+                break;
+            }
+        }
+    }
+    if (selected == layout->fill_slots.size() && layout->fill_slots.size() < MAX_FILLERS) {
+        layout->fill_slots.emplace_back(
+            unique_ptr<mrf_layout::filler_slot>(new mrf_layout::filler_slot()));
+        selected = layout->fill_slots.size() - 1;
+        layout->fill_slots[selected]->worker = thread(fill_thread, layout, selected);
+    }
+    if (selected == layout->fill_slots.size()) {
+        selected = 0;
+        for (size_t i = 1; i < layout->fill_slots.size(); i++)
+            if (layout->fill_slots[i]->jobs.size() < layout->fill_slots[selected]->jobs.size())
+                selected = i;
+    }
+
+    auto &slot = *layout->fill_slots[selected];
+    layout->home[job.group] = selected;
+    if (layout->home.size() > 65536) {
+        layout->home.clear();
+        layout->home[job.group] = selected;
+    }
+    slot.pending[job.group]++;
+    slot.jobs.push_back(&job);
+    slot.cv.notify_one();
     layout->done_cv.wait(lock, [&job] { return job.done; });
     return job.message;
 }

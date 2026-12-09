@@ -10,9 +10,9 @@ Current scope: static MRFs and caching MRFs, with local index and data files. Da
 
 An MRF whose header has a `<CachedSource><Source>` element is a cache: its index and data files start empty or missing. When the index record of a requested tile is still blank, the GDAL MRF driver reads the tile from the source, which can be anything GDAL opens, compresses it and appends it to the data file. The module then sends the stored bytes, as it does for every later request of that tile. No module configuration is needed, the header decides.
 
-- The cache is filled by up to 8 threads per httpd process and cached MRF, started on demand. Each one opens the MRF and its source, since a GDAL dataset can't be shared between threads.
+- Up to 8 fill threads per httpd process and cache are started on demand. Tiles in one `FillGroup`×`FillGroup` block are filled serially by the same thread, so they share what GDAL read from the source. Each thread opens the MRF and its source, since a GDAL dataset can't be shared between threads.
 - A lock file, named as the index file with `.lock` appended, makes the threads and processes that serve the same cache store each tile once. Different tiles are read from the source at the same time, only the append to the data file is exclusive.
-- httpd needs write access to the folder of the index and data files, and whatever environment the source needs (`GDAL_DRIVER_PATH`, credentials), passed with `PassEnv`.
+- httpd needs write access to the folder of the index and data files. GDAL sees the environment httpd is started with; `PassEnv` and `SetEnv` do not change the environment GDAL sees. Per-cache options can be set with `GDALConfig`. Options GDAL reads once per process, including `GDAL_CACHEMAX` and `CPL_VSIL_CURL_CACHE_SIZE`, have to be in that environment.
 - A tile that is all NoData in the source is recorded as empty and gets the `EmptyTile` response.
 - The tiles are whatever the compression of the cache MRF produces. For LERC tiles that mod_convert has to read, create the cache with `OPTIONS="V1:YES"`.
 - The cache is never evicted or refreshed. Remove the index and data files while httpd is stopped to start over.
@@ -49,6 +49,14 @@ Optional. By default the names are taken from the MRF header, or derived from th
 **SkippedLevels** _N_
 
 Optional, defaults to 0. Number of levels at the top of the MRF pyramid that are not part of the tile matrix set, same as mod_mrf.
+
+**FillGroup** _N_
+
+Optional, defaults to 2. Positive integer tile-block width and height for cache-fill affinity. Tiles in the same `N`×`N` block at a level are filled serially by the same fill thread while that group has pending work, allowing GDAL to reuse that thread's source-read cache.
+
+**GDALConfig** _KEY VALUE_
+
+Optional and repeatable. Sets a GDAL thread-local config option in each cache fill thread before it opens any dataset; the option is reset when the thread exits. It has no effect for a static MRF. For a NISAR granule source, `GDALConfig NISAR_PREFETCH_GRID 3` merges the source chunks under a tile into one request (measured in us-west-2 on a GCOV granule: cold-tile median 125 ms → 27 ms at one client).
 
 **ETagSeed** _value_
 
