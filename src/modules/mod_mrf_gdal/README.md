@@ -1,4 +1,4 @@
-# mod_gdal_mrf
+# mod_mrf_gdal
 
 An Apache module that serves tiles from MRF files, using the GDAL MRF driver to read the structure of the MRF. It coexists with [mod_mrf](../mod_mrf/README.md) and is selected per layer.
 
@@ -24,15 +24,15 @@ Requires GDAL built with the MRF driver (`gdal-config` in the path), httpd, and 
 
 ## Apache directives
 
-**GDAL_MRF_RegExp** _pattern_
+**MRF_GDAL_RegExp** _pattern_
 
 Required, can be repeated. The module only handles requests that match one of the patterns.
 
-**GDAL_MRF_ConfigurationFile** _file_
+**MRF_GDAL_ConfigurationFile** _file_
 
 Required. The AHTSE style configuration file for this location, see below.
 
-**GDAL_MRF_Indirect** _On|Off_
+**MRF_GDAL_Indirect** _On|Off_
 
 If on, the module only responds to internal subrequests.
 
@@ -70,8 +70,8 @@ Optional. The file sent when the requested tile is not present in the MRF. Witho
 
 ```
 <Directory /var/www/html/wmts/epsg4326/my_layer/default/250m>
-    GDAL_MRF_ConfigurationFile /etc/onearth/config/my_layer.config
-    GDAL_MRF_RegExp my_layer
+    MRF_GDAL_ConfigurationFile /etc/onearth/config/my_layer.config
+    MRF_GDAL_RegExp my_layer
 </Directory>
 ```
 

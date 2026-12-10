@@ -1,4 +1,4 @@
-MODULE = mod_gdal_mrf
+MODULE = mod_mrf_gdal
 TARGET = .libs/$(MODULE).so
 C_SRC = $(MODULE).cpp
 

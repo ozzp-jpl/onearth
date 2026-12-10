@@ -135,7 +135,7 @@ WORKDIR /home/oe2/onearth/src/modules/mod_mrf/src/
 RUN cp /home/oe2/onearth/ci/Makefile.lcl . && \
     make && make install
 
-WORKDIR /home/oe2/onearth/src/modules/mod_gdal_mrf/src/
+WORKDIR /home/oe2/onearth/src/modules/mod_mrf_gdal/src/
 RUN cp /home/oe2/onearth/ci/Makefile.lcl . && \
     make && make install
 

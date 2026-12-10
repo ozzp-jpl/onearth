@@ -14,8 +14,8 @@
 # limitations under the License.
 
 #
-# Tests for mod_gdal_mrf
-# Static MRFs are served by mod_mrf and by mod_gdal_mrf, the responses have to be identical
+# Tests for mod_mrf_gdal
+# Static MRFs are served by mod_mrf and by mod_mrf_gdal, the responses have to be identical
 #
 
 import os
@@ -48,8 +48,8 @@ APACHE_HEADER = """<IfModule !mrf_module>
    LoadModule mrf_module modules/mod_mrf.so
 </IfModule>
 
-<IfModule !gdal_mrf_module>
-   LoadModule gdal_mrf_module modules/mod_gdal_mrf.so
+<IfModule !mrf_gdal_module>
+   LoadModule mrf_gdal_module modules/mod_mrf_gdal.so
 </IfModule>
 
 <IfModule !receive_module>
@@ -60,7 +60,7 @@ APACHE_HEADER = """<IfModule !mrf_module>
     Require all granted
 </Directory>
 
-Alias /test_mod_gdal_mrf {root}
+Alias /test_mod_mrf_gdal {root}
 """
 
 APACHE_LAYER = """
@@ -70,8 +70,8 @@ APACHE_LAYER = """
 </Directory>
 
 <Directory {root}/gdal/{name}>
-    GDAL_MRF_ConfigurationFile {root}/gdal/{name}/layer.config
-    GDAL_MRF_RegExp {name}
+    MRF_GDAL_ConfigurationFile {root}/gdal/{name}/layer.config
+    MRF_GDAL_RegExp {name}
 </Directory>
 """
 
@@ -84,7 +84,7 @@ DataFile {mrf}{ext}
 {empty}
 """
 
-MOD_GDAL_MRF_CONFIG = """MRF {mrf}.mrf
+MOD_MRF_GDAL_CONFIG = """MRF {mrf}.mrf
 SkippedLevels {skip}
 ETagSeed abcde
 {empty}
@@ -94,10 +94,10 @@ COMPARED_HEADERS = ('ETag', 'Content-Type', 'Content-Length',
                     'Access-Control-Allow-Origin', 'Access-Control-Expose-Headers')
 
 
-class TestModGdalMrf(unittest.TestCase):
+class TestModMrfGdal(unittest.TestCase):
     @classmethod
     def setUpClass(self):
-        self.root = '/build/test/ci_tests/tmp/mod_gdal_mrf_test'
+        self.root = '/build/test/ci_tests/tmp/mod_mrf_gdal_test'
         make_dir_tree(self.root, ignore_existing=True)
         empty_tile = os.path.join(self.root, 'empty.bin')
         with open(empty_tile, 'wb') as f:
@@ -121,7 +121,7 @@ class TestModGdalMrf(unittest.TestCase):
                       'px': px, 'py': py, 'skip': skip, 'mrf': mrf, 'ext': ext,
                       # Every other layer has an empty tile, the others return 404
                       'empty': 'EmptyTile ' + empty_tile if i % 2 else ''}
-            for module, template in (('mrf', MOD_MRF_CONFIG), ('gdal', MOD_GDAL_MRF_CONFIG)):
+            for module, template in (('mrf', MOD_MRF_CONFIG), ('gdal', MOD_MRF_GDAL_CONFIG)):
                 path = os.path.join(self.root, module, name)
                 make_dir_tree(path, ignore_existing=True)
                 with open(os.path.join(path, 'layer.config'), 'w') as f:
@@ -129,16 +129,16 @@ class TestModGdalMrf(unittest.TestCase):
             apache_config += APACHE_LAYER.format(root=self.root, name=name)
             self.layers.append((name, levels[skip:]))
 
-        self.apache_config_path = os.path.join(APACHE_CONFIG_DIR, 'test_mod_gdal_mrf.conf')
+        self.apache_config_path = os.path.join(APACHE_CONFIG_DIR, 'test_mod_mrf_gdal.conf')
         with open(self.apache_config_path, 'w+') as f:
             f.write(apache_config)
         restart_apache()
 
     def compare(self, name, tile, headers=None):
-        responses = [requests.get('http://localhost/test_mod_gdal_mrf/{}/{}/{}'.format(
+        responses = [requests.get('http://localhost/test_mod_mrf_gdal/{}/{}/{}'.format(
             module, name, tile), headers=headers) for module in ('mrf', 'gdal')]
         ref, out = responses
-        msg = 'mod_gdal_mrf differs from mod_mrf for {} {}'.format(name, tile)
+        msg = 'mod_mrf_gdal differs from mod_mrf for {} {}'.format(name, tile)
         self.assertEqual(ref.status_code, out.status_code, msg)
         for h in COMPARED_HEADERS:
             self.assertEqual(ref.headers.get(h), out.headers.get(h), msg + ', header ' + h)
@@ -179,13 +179,13 @@ class TestModGdalMrf(unittest.TestCase):
             shutil.rmtree(self.root)
 
 
-class TestModGdalMrfCached(unittest.TestCase):
+class TestModMrfGdalCached(unittest.TestCase):
     """An MRF with a cached source: tiles are read from the source by GDAL on the
     first request, stored in the cache MRF and served from there afterwards."""
 
     @classmethod
     def setUpClass(self):
-        self.root = '/build/test/ci_tests/tmp/mod_gdal_mrf_cached_test'
+        self.root = '/build/test/ci_tests/tmp/mod_mrf_gdal_cached_test'
         make_dir_tree(self.root, ignore_existing=True)
         rgb_source = os.path.join(TEST_DATA_DIR, TEST_MRFS[0][0] + '.mrf')
         # One band, a cache with more bands and tiles past the raster edge is refused
@@ -243,25 +243,25 @@ class TestModGdalMrfCached(unittest.TestCase):
         self.group_height = (group_band.YSize + group_py - 1) // group_py
         group_ds = None
 
-        self.apache_config_path = os.path.join(APACHE_CONFIG_DIR, 'test_mod_gdal_mrf_cached.conf')
+        self.apache_config_path = os.path.join(APACHE_CONFIG_DIR, 'test_mod_mrf_gdal_cached.conf')
         with open(self.apache_config_path, 'w+') as f:
             apache_config = APACHE_HEADER.format(root=self.root).replace(
-                '/test_mod_gdal_mrf ', '/test_mod_gdal_mrf_cached ') + """
+                '/test_mod_mrf_gdal ', '/test_mod_mrf_gdal_cached ') + """
 <Directory {root}/cached>
-    GDAL_MRF_ConfigurationFile {root}/layer.config
-    GDAL_MRF_RegExp cached
+    MRF_GDAL_ConfigurationFile {root}/layer.config
+    MRF_GDAL_RegExp cached
 </Directory>
 
 <Directory {root}/rgb>
-    GDAL_MRF_ConfigurationFile {root}/rgb.config
-    GDAL_MRF_RegExp rgb
+    MRF_GDAL_ConfigurationFile {root}/rgb.config
+    MRF_GDAL_RegExp rgb
 </Directory>
 """.format(root=self.root)
             for name in self.extra_caches:
                 apache_config += """
 <Directory {root}/{name}>
-    GDAL_MRF_ConfigurationFile {root}/{name}/layer.config
-    GDAL_MRF_RegExp {name}
+    MRF_GDAL_ConfigurationFile {root}/{name}/layer.config
+    MRF_GDAL_RegExp {name}
 </Directory>
 """.format(root=self.root, name=name)
             f.write(apache_config)
@@ -271,7 +271,7 @@ class TestModGdalMrfCached(unittest.TestCase):
 
     def get(self, tile):
         row, col = tile
-        return requests.get('http://localhost/test_mod_gdal_mrf_cached/cached/{}/{}/{}'.format(
+        return requests.get('http://localhost/test_mod_mrf_gdal_cached/cached/{}/{}/{}'.format(
             self.level, row, col))
 
     def get_from(self, layer, tile, level=None):
@@ -279,7 +279,7 @@ class TestModGdalMrfCached(unittest.TestCase):
         if level is None:
             level = self.level
         return requests.get(
-            'http://localhost/test_mod_gdal_mrf_cached/{}/{}/{}/{}'.format(
+            'http://localhost/test_mod_mrf_gdal_cached/{}/{}/{}/{}'.format(
                 layer, level, row, col))
 
     @staticmethod
@@ -373,14 +373,14 @@ class TestModGdalMrfCached(unittest.TestCase):
     def test_multiband_cache_with_clipped_tiles_is_refused(self):
         # The low resolution levels of this three band cache have tiles larger than the raster
         response = requests.get(
-            'http://localhost/test_mod_gdal_mrf_cached/rgb/{}/0/0'.format(self.level))
+            'http://localhost/test_mod_mrf_gdal_cached/rgb/{}/0/0'.format(self.level))
         self.assertEqual(response.status_code, 500)
         self.assertFalse(os.path.exists(os.path.join(self.root, 'rgb.ppg')))
 
     def test_multiband_cache_with_clipped_tiles_is_refused(self):
         # The low resolution levels of this three band cache have tiles larger than the raster
         response = requests.get(
-            'http://localhost/test_mod_gdal_mrf_cached/rgb/{}/0/0'.format(self.level))
+            'http://localhost/test_mod_mrf_gdal_cached/rgb/{}/0/0'.format(self.level))
         self.assertEqual(response.status_code, 500)
         self.assertFalse(os.path.exists(os.path.join(self.root, 'rgb.ppg')))
 
@@ -400,8 +400,8 @@ if __name__ == '__main__':
         action='store',
         type='string',
         dest='outfile',
-        default='test_mod_gdal_mrf_results.xml',
-        help='Specify XML output file (default is test_mod_gdal_mrf_results.xml'
+        default='test_mod_mrf_gdal_results.xml',
+        help='Specify XML output file (default is test_mod_mrf_gdal_results.xml'
     )
 
     parser.add_option(

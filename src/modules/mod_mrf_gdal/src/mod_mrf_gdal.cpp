@@ -47,7 +47,7 @@ struct gdal_config_option {
     const char *value;
 };
 
-struct gdal_mrf_conf {
+struct mrf_gdal_conf {
     // array of guard regexp, one of them has to match
     apr_array_header_t *arr_rxp;
 
@@ -180,14 +180,14 @@ struct mrf_layout {
 // Threads filling the cache, per cached MRF and process. Each one opens the cached source.
 #define MAX_FILLERS 8
 
-extern module AP_MODULE_DECLARE_DATA gdal_mrf_module;
+extern module AP_MODULE_DECLARE_DATA mrf_gdal_module;
 
 #if defined(APLOG_USE_MODULE)
-APLOG_USE_MODULE(gdal_mrf);
+APLOG_USE_MODULE(mrf_gdal);
 #endif
 
 static void *create_dir_config(apr_pool_t *p, char *dummy) {
-    auto *c = static_cast<gdal_mrf_conf *>(apr_pcalloc(p, sizeof(gdal_mrf_conf)));
+    auto *c = static_cast<mrf_gdal_conf *>(apr_pcalloc(p, sizeof(mrf_gdal_conf)));
     c->fill_group = 4;
     c->gdal_config = apr_array_make(p, 0, sizeof(gdal_config_option));
     return c;
@@ -241,7 +241,7 @@ static int parse_gdal_config(void *baton, const char *key, const char *value) {
 static const char *file_set(cmd_parms *cmd, void *dconf, const char *arg)
 {
     ap_assert(sizeof(apr_off_t) == 8);
-    gdal_mrf_conf *c = (gdal_mrf_conf *)dconf;
+    mrf_gdal_conf *c = (mrf_gdal_conf *)dconf;
     const char *err_message, *line;
 
     apr_table_t *kvp = readAHTSEConfig(cmd->temp_pool, arg, &err_message);
@@ -344,7 +344,7 @@ static GDALDatasetH open_mrf(const char *mrf, bool caching = true) {
 }
 
 // Uses GDAL to read the structure of the MRF, then opens the index and data files
-static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
+static shared_ptr<mrf_layout> load_layout(const mrf_gdal_conf *cfg) {
     static once_flag registered;
     call_once(registered, GDALAllRegister);
 
@@ -453,7 +453,7 @@ static shared_ptr<mrf_layout> load_layout(const gdal_mrf_conf *cfg) {
 }
 
 // The MRF structure is read once per process and set of MRF, index and data files
-static shared_ptr<mrf_layout> get_layout(const gdal_mrf_conf *cfg) {
+static shared_ptr<mrf_layout> get_layout(const mrf_gdal_conf *cfg) {
     static mutex mx;
     static map<string, shared_ptr<mrf_layout>> layouts;
     lock_guard<mutex> lock(mx);
@@ -718,7 +718,7 @@ static int handler(request_rec *r) {
     if (r->method_number != M_GET)
         return DECLINED;
 
-    auto cfg = get_conf<gdal_mrf_conf>(r, &gdal_mrf_module);
+    auto cfg = get_conf<mrf_gdal_conf>(r, &mrf_gdal_module);
     if (!cfg->mrf || (cfg->indirect && !r->main) ||
         !requestMatches(r, cfg->arr_rxp))
         return DECLINED;
@@ -800,7 +800,7 @@ static int handler(request_rec *r) {
 
     apr_size_t size = static_cast<apr_size_t>(index.size);
     storage_manager img(apr_palloc(r->pool, size), size);
-    SERR_IF(!img.buffer, "Memory allocation error in mod_gdal_mrf");
+    SERR_IF(!img.buffer, "Memory allocation error in mod_mrf_gdal");
     // Another process might have created the data file of the cache
     if (layout->data_fd < 0 && layout->cached)
         layout->open_files();
@@ -827,23 +827,23 @@ static int handler(request_rec *r) {
 
 static const command_rec cmds[] = {
     AP_INIT_TAKE1(
-    "GDAL_MRF_RegExp",
-    (cmd_func)set_regexp<gdal_mrf_conf>,
+    "MRF_GDAL_RegExp",
+    (cmd_func)set_regexp<mrf_gdal_conf>,
     0, // Self-pass argument
     ACCESS_CONF, // availability
     "Regular expression that the URL has to match.  At least one is required."
     ),
 
     AP_INIT_FLAG(
-    "GDAL_MRF_Indirect",
+    "MRF_GDAL_Indirect",
     (cmd_func) ap_set_flag_slot,
-    (void *)APR_OFFSETOF(gdal_mrf_conf, indirect),
+    (void *)APR_OFFSETOF(mrf_gdal_conf, indirect),
     ACCESS_CONF,
     "If set, this configuration only responds to subrequests"
     ),
 
     AP_INIT_TAKE1(
-    "GDAL_MRF_ConfigurationFile",
+    "MRF_GDAL_ConfigurationFile",
     (cmd_func) file_set, // Callback
     0, // Self-pass argument
     ACCESS_CONF, // availability
@@ -858,7 +858,7 @@ static void register_hooks(apr_pool_t *p) {
     ap_hook_handler(handler, NULL, NULL, APR_HOOK_FIRST + 1);
 }
 
-module AP_MODULE_DECLARE_DATA gdal_mrf_module = {
+module AP_MODULE_DECLARE_DATA mrf_gdal_module = {
     STANDARD20_MODULE_STUFF,
     create_dir_config,
     0, // No dir_merge
